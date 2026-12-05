@@ -1,4 +1,10 @@
 const nextConfig = {
+    async headers() {
+        return [{
+            source: "/sw.js",
+            headers: [{ key: "Cache-Control", value: "no-cache" }]
+        }];
+    },
     async rewrites() {
         return [
             { source: "/", destination: "/index.html" },

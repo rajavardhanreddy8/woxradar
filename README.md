@@ -7,11 +7,13 @@ It is built for campus life beyond class groups: activities, opportunities, borr
 ## What students can do
 
 - Sign up only with a confirmed @woxsen.edu.in email.
+- Continue with a Woxsen Google account after the Google provider is configured.
 - Complete a 14-question introduction and choose whether to be discoverable.
 - Add a social contact for an accepted connection; contact details are not shown on match cards.
 - Browse campus posts: Activity, Opportunity, Exchange, and Gig.
 - React to and comment on posts.
 - Create or join public Circles; request access to private Circles.
+- Use **Save for offline** in Explore to browse saved post listings and public Circles for 24 hours on this device. The saved copy is read-only.
 - Join the matching pool for an Activity and see other opted-in, discoverable students.
 - Send, accept, decline, or cancel an introduction request.
 
@@ -53,6 +55,8 @@ Set these environment variables:
 
     NEXT_PUBLIC_SUPABASE_URL=your-project-url
     NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=your-publishable-key
+
+For Google sign-in, enable the Google provider in the same Supabase project used by WoxRadar. Configure a Google Cloud web OAuth client with the app origin and the Supabase callback URL shown in the provider settings. Put the client ID and secret in Supabase, then add the app's `/auth/callback/google` URL to Supabase's allowed redirect URLs.
 
 ## Quality checks
 
