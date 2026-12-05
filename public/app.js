@@ -135,13 +135,11 @@ const defaultState = {
 
 function loadState() {
   try {
-    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
-    return saved ? {
-      ...defaultState,
-      ...saved,
-      profile: { ...defaultState.profile, ...(saved.profile || {}) },
-      answers: { ...defaultState.answers, ...(saved.answers || {}) }
-    } : structuredClone(defaultState);
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY)) || {};
+    const preferences = { tab: saved.tab || "explore", filter: saved.filter || "All", query: saved.query || "" };
+    // Older releases stored the whole campus session here. Keep navigation preferences only.
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(preferences));
+    return { ...structuredClone(defaultState), ...preferences };
   } catch {
     return structuredClone(defaultState);
   }
@@ -151,6 +149,83 @@ let state = loadState();
 let toastTimer;
 let sharedDataAvailable = true;
 let liveMatches = [];
+let campusListsLoaded = false;
+let bootVersion = 0;
+const offlineStorageKey = "woxradar-offline-campus-v1";
+const offlineLifetime = 24 * 60 * 60 * 1000;
+
+function clearOfflineCampus() {
+  try { localStorage.removeItem(offlineStorageKey); } catch {}
+}
+
+function offlineCampus() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(offlineStorageKey));
+    if (saved && Date.now() - saved.savedAt < offlineLifetime) return saved;
+    clearOfflineCampus();
+  } catch {}
+  return null;
+}
+
+async function saveOfflineCampus() {
+  const userId = viewer?.userId;
+  const registration = await offlineWorker;
+  if (!registration?.active && !navigator.serviceWorker?.controller) {
+    return showToast("Offline access is still preparing. Try again in a moment.");
+  }
+  if (!userId || userId !== viewer?.userId || !campusListsLoaded) return;
+  try {
+    const posts = state.customPosts.filter(post => post.status === "open")
+      .map(({ title, type, time, place }) => ({ title, type, time, place }));
+    const circles = state.customCircles.filter(circle => circle.visibility === "public").slice(0, 40)
+      .map(({ name, category }) => ({ name, category }));
+    localStorage.setItem(offlineStorageKey, JSON.stringify({ userId, savedAt: Date.now(), posts, circles }));
+    showToast("Explore and public Circles are saved on this device for 24 hours.");
+  } catch {
+    showToast("This browser could not save the offline copy.");
+  }
+}
+
+function showOffline() {
+  ++bootVersion;
+  campusListsLoaded = false;
+  liveMatches = [];
+  viewer = undefined;
+  reviewerMode = false;
+  state = loadState();
+  closeModal();
+  $("#modalContent").replaceChildren();
+  $("#workspace").replaceChildren();
+  $("#appShell").hidden = true;
+  const saved = offlineCampus();
+  const screen = $("#authScreen");
+  screen.hidden = false;
+  screen.innerHTML = `<section class="auth-card offline-card">
+    <span class="auth-brand">${icon("compass")} WoxRadar · Woxsen</span>
+    <h1>You’re offline</h1>
+    <p>${saved ? `Showing the campus list saved ${esc(new Date(saved.savedAt).toLocaleString())}. Reconnect to see updates or post.` : "Reconnect to sign in and save a copy of Explore and public Circles for offline browsing."}</p>
+    ${saved ? `<label class="field">Search saved campus items<input id="offlineSearch" type="search" placeholder="Search posts and Circles"></label>
+      <div id="offlineLists"></div>
+      <button class="btn btn-outline" id="clearOffline" type="button">Clear saved copy</button>` : ""}
+    <button class="btn btn-dark" id="retryCampus" type="button">Try reconnecting</button>
+  </section>`;
+  $("#retryCampus").addEventListener("click", boot);
+  if (!saved) return;
+  const search = $("#offlineSearch");
+  const renderLists = () => {
+    const query = search.value.trim().toLowerCase();
+    const list = (items, title, label) => {
+      const matches = items.filter(item => Object.values(item).join(" ").toLowerCase().includes(query));
+      return `<section class="offline-list"><h2>${title}</h2>${matches.length ? `<ul>${matches.map(item =>
+        `<li><strong>${esc(label(item))}</strong><small>${esc((item.name ? [item.category] : [item.type, item.time, item.place]).filter(Boolean).join(" · "))}</small></li>`).join("")}</ul>` : "<p>No saved items match.</p>"}</section>`;
+    };
+    $("#offlineLists").innerHTML = list(saved.posts, "Explore", item => item.title)
+      + list(saved.circles, "Public Circles", item => item.name);
+  };
+  renderLists();
+  search.addEventListener("input", renderLists);
+  $("#clearOffline").addEventListener("click", () => { clearOfflineCampus(); showOffline(); });
+}
 
 async function request(url, options) {
   const response = await fetch(url, { cache: "no-store", ...options });
@@ -180,8 +255,10 @@ function showAuthentication(message = "") {
   screen.innerHTML = `<section class="auth-card">
     <span class="auth-brand">${icon("compass")} WoxRadar · Woxsen</span>
     <h1>Meet through something you both want to do.</h1>
-    <p>Sign in with your Woxsen email, confirm the link in your inbox, and complete your introduction before accessing campus features.</p>
+    <p>Use your @woxsen.edu.in account to access WoxRadar.</p>
     <form id="authForm" class="auth-form">
+      <button id="googleSignIn" class="btn btn-outline" type="button">Continue with Google</button>
+      <div class="auth-divider"><span>Or use email and password</span></div>
       <label class="field">College email<input name="email" type="email" required autocomplete="email" placeholder="you@woxsen.edu.in"></label>
       <label class="field">Password<input name="password" type="password" required minlength="8" autocomplete="current-password" placeholder="8+ characters, uppercase, lowercase, number"></label>
       <button class="btn btn-dark" type="submit">Sign in or create account ${icon("arrow")}</button>
@@ -191,7 +268,21 @@ function showAuthentication(message = "") {
     <div class="auth-features"><div class="auth-feature"><strong>Woxsen-only access</strong><p>Supabase confirms the college inbox before the account can enter.</p></div><div class="auth-feature"><strong>Consent-first discovery</strong><p>Discovery and contact sharing remain under each student's control.</p></div></div>
   </section>`;
   $("#authForm").addEventListener("submit", authenticate);
+  $("#googleSignIn").addEventListener("click", signInWithGoogle);
   $("#resendConfirmation").addEventListener("click", resendConfirmation);
+}
+
+async function signInWithGoogle() {
+  const button = $("#googleSignIn");
+  button.disabled = true;
+  try {
+    const result = await authRequest({ action: "google" });
+    if (!result.url) throw new Error(result.error || "Could not start Google sign-in.");
+    window.location.assign(result.url);
+  } catch (error) {
+    authMessage(error.message);
+    button.disabled = false;
+  }
 }
 
 function authMessage(message) {
@@ -310,37 +401,48 @@ function applyViewer(profile) {
 }
 
 async function boot() {
+  if (!navigator.onLine) return showOffline();
+  const version = ++bootVersion;
+  const params = new URLSearchParams(location.search);
   try {
     const profileResult = await fetch("/api/profile", { cache: "no-store" });
+    if (version !== bootVersion) return;
     if (profileResult.status === 401) {
-      const params = new URLSearchParams(location.search);
-      const message = params.has("confirmed")
-        ? "Your email is confirmed. Sign in to continue."
-        : params.has("confirmation_failed")
-          ? "That confirmation link is no longer valid. Request a fresh link and open only the newest one."
-          : "";
-      return showAuthentication(message);
+      clearOfflineCampus();
+      if (params.has("google_campus_email")) return showAuthentication("Choose your @woxsen.edu.in Google account.");
+      if (params.has("google_failed")) return showAuthentication("Google sign-in could not be completed. Try again or use email and password.");
+      if (params.has("confirmed")) return showAuthentication("Your email is confirmed. Sign in to continue.");
+      if (params.has("confirmation_failed")) return showAuthentication("That confirmation link is no longer valid. Request a fresh link and open only the newest one.");
+      return showAuthentication();
     }
     const data = await profileResult.json();
+    if (version !== bootVersion) return;
     if (!profileResult.ok || !data.profile) throw new Error(data.error || "Could not load your account.");
+    if (offlineCampus()?.userId !== data.profile.userId) clearOfflineCampus();
     applyViewer(data.profile);
+    if (!data.profile.profileCompleted || params.has("setup")) state.tab = "profile";
+    await loadCampusData(version);
+    if (version !== bootVersion) return;
     $("#authScreen").hidden = true;
     $("#appShell").hidden = false;
-    if (!data.profile.profileCompleted || new URLSearchParams(location.search).has("setup")) state.tab = "profile";
-    await loadCampusData();
     updateChrome();
     renderCurrent();
   } catch (error) {
+    if (version !== bootVersion) return;
+    if (!navigator.onLine || error instanceof TypeError) return showOffline();
     showAuthentication(error.message || "WoxRadar could not start.");
   }
 }
 
-async function loadCampusData() {
+async function loadCampusData(version = bootVersion) {
   const results = await Promise.allSettled([
     request("/api/posts"),
     request("/api/circles"),
     request("/api/requests")
   ]);
+  if (version !== bootVersion) return;
+  campusListsLoaded = results[0].status === "fulfilled" && results[0].value.storage === "supabase"
+    && results[1].status === "fulfilled" && results[1].value.storage === "supabase";
   if (results[0].status === "fulfilled" && results[0].value.posts) {
     sharedDataAvailable = results[0].value.storage !== "browser";
     if (sharedDataAvailable) state.customPosts = results[0].value.posts.map(post => ({ ...post, tags: Array.isArray(post.tags) ? post.tags : JSON.parse(post.tags || "[]") }));
@@ -367,7 +469,10 @@ async function loadCampusData() {
 }
 
 function save() {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  if (!reviewerMode) {
+    const { tab, filter, query } = state;
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ tab, filter, query })); } catch {}
+  }
   updateChrome();
 }
 
@@ -444,14 +549,15 @@ function hero(kicker, title, copy, actions = "", stat = "") {
 function renderNav() {
   const pendingCount = state.requests.filter(item => item.status === "pending").length;
   const acceptedCircles = state.joinedCircles.length;
-  const markup = navItems.map(([id, iconName, label]) => {
+  const mobileLabels = { matches: "People", profile: "Profile", impact: "Activity" };
+  const markup = mobile => navItems.map(([id, iconName, label]) => {
     const count = id === "requests" ? pendingCount : id === "circles" ? acceptedCircles : 0;
-    return `<button class="nav-item ${state.tab === id ? "active" : ""}" type="button" data-nav="${id}">
-      ${icon(iconName)}<span>${label}</span>${count ? `<span class="nav-count">${count}</span>` : ""}
+    return `<button class="nav-item ${state.tab === id ? "active" : ""}" type="button" data-nav="${id}" aria-label="${label}" ${state.tab === id ? 'aria-current="page"' : ""}>
+      ${icon(iconName)}<span>${mobile ? mobileLabels[id] || label : label}</span>${count ? `<span class="nav-count">${count}</span>` : ""}
     </button>`;
   }).join("");
-  $("#desktopNav").innerHTML = markup;
-  $("#mobileNav").innerHTML = markup;
+  $("#desktopNav").innerHTML = markup(false);
+  $("#mobileNav").innerHTML = markup(true);
   $$("[data-nav]").forEach(button => button.addEventListener("click", () => switchTab(button.dataset.nav)));
 }
 
@@ -505,6 +611,7 @@ function renderExplore() {
     ${hero("Woxsen University", "Do more than notice what is happening.", "Find the next campus activity that fits you, then make it easier to show up with someone new.", actions, stat)}
     <div class="section-heading">
       <div><p>Today at Woxsen</p><h2>Explore with a reason to act</h2></div>
+      ${campusListsLoaded && "serviceWorker" in navigator ? '<button class="btn btn-outline" type="button" id="saveOffline">Save for offline</button>' : ""}
       <div class="filter-row">
         ${["All", "Activity", "Opportunity", "Exchange", "Gig"].map(item =>
           `<button class="filter-chip ${state.filter === item ? "active" : ""}" type="button" data-filter="${item}">${item}</button>`
@@ -522,6 +629,7 @@ function renderExplore() {
     switchTab("matches");
   });
   $("#openComposer").addEventListener("click", openComposer);
+  $("#saveOffline")?.addEventListener("click", saveOfflineCampus);
   $("#clearSearch")?.addEventListener("click", () => {
     state.query = ""; state.filter = "All"; save(); renderExplore();
   });
@@ -1162,4 +1270,9 @@ $$("[data-quick]").forEach(button => button.addEventListener("click", () => {
   renderExplore();
 }));
 
+const offlineWorker = "serviceWorker" in navigator
+  ? navigator.serviceWorker.register("/sw.js").catch(() => null)
+  : Promise.resolve(null);
+window.addEventListener("offline", showOffline);
+window.addEventListener("online", boot);
 boot();
